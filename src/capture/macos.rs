@@ -1,3 +1,5 @@
+use std::ffi::c_void;
+
 use anyhow::{Context, Result, anyhow};
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::{CGImageExt, SCScreenshotManager};
@@ -66,6 +68,45 @@ pub fn freeze_displays(hide_desktop_icons: bool) -> Result<Vec<DisplayShot>> {
     Ok(shots)
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCreate(option: u32, relative_to: u32) -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Ids of the on-screen windows, front to back.
+fn window_stack() -> Vec<u32> {
+    const ON_SCREEN_ONLY: u32 = 1;
+    // SAFETY: the array is owned by us (Create rule) and holds window ids stored directly as
+    // pointer-sized values, not pointers to dereference.
+    unsafe {
+        let array = CGWindowListCreate(ON_SCREEN_ONLY, 0);
+        if array.is_null() {
+            return vec![];
+        }
+        let ids = (0..CFArrayGetCount(array))
+            .map(|i| CFArrayGetValueAtIndex(array, i) as usize as u32)
+            .collect();
+        CFRelease(array);
+        ids
+    }
+}
+
+fn sort_front_to_back(windows: &mut [PickableWindow], stack: &[u32]) {
+    windows.sort_by_key(|w| {
+        stack
+            .iter()
+            .position(|id| *id == w.id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 /// Normal app windows, front to back, excluding Kirei's own. Frames are in global points with the
 /// origin at the top-left of the main display, like gpui's.
 pub fn pickable_windows() -> Vec<PickableWindow> {
@@ -73,7 +114,7 @@ pub fn pickable_windows() -> Vec<PickableWindow> {
         return vec![];
     };
     let me = std::process::id() as i32;
-    content
+    let mut windows: Vec<_> = content
         .windows()
         .into_iter()
         .filter(|w| {
@@ -94,7 +135,10 @@ pub fn pickable_windows() -> Vec<PickableWindow> {
                 h: f.size.height,
             }
         })
-        .collect()
+        .collect();
+    // ScreenCaptureKit doesn't return windows in stacking order.
+    sort_front_to_back(&mut windows, &window_stack());
+    windows
 }
 
 /// One window on its own, with its transparent rounded corners and without the shadow.
@@ -357,5 +401,23 @@ impl Recording {
         self.stream.stop_capture().ok();
         let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         (size > 0 && !self.failed.load(std::sync::atomic::Ordering::Relaxed)).then_some(self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_follow_the_screen_stack() {
+        let mut windows = [30, 99, 10, 20].map(|id| PickableWindow {
+            id,
+            x: 0.,
+            y: 0.,
+            w: 100.,
+            h: 100.,
+        });
+        sort_front_to_back(&mut windows, &[10, 20, 30]);
+        assert_eq!(windows.map(|w| w.id), [10, 20, 30, 99]);
     }
 }
